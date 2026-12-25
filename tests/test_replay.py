@@ -1,6 +1,9 @@
 """`replay` without Spark: a fake job writes a new snapshot to its table, or fails the way a test wants."""
 
 import json
+import os
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,18 +28,18 @@ def jobs(world, monkeypatch):  # noqa: F811
         writes, code = fail.get(name, (True, 0))
         if writes:
             world.tables[f"demo.{name}"].current = next(new)
-        if code == "ctrl-c":
+        if code == "left":
             raise KeyboardInterrupt
-        return SimpleNamespace(returncode=code)
+        return code and str(code)
 
-    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli, "run_job", run)
     Path("jobs.yaml").write_text("".join(f"{name}: run {name}\n" for name in ORDER))
     assert _undo(monkeypatch, "apply", "plan.json") == 0
     return SimpleNamespace(world=world, ran=ran, fail=fail)
 
 
-def replay(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["undo", "replay", "plan.json"])
+def replay(monkeypatch, *more, plan="plan.json"):
+    monkeypatch.setattr(sys, "argv", ["undo", "replay", plan, *more])
     with pytest.raises(SystemExit) as stop:
         cli.main()
     return stop.value.code
@@ -54,7 +57,7 @@ def test_not_applied_yet_refuses(jobs, monkeypatch):
     assert "Run `undo apply` first" in replay(monkeypatch) and not jobs.ran
 
 
-@pytest.mark.parametrize("how", [1, "ctrl-c"])
+@pytest.mark.parametrize("how", [1, "interrupted"])
 def test_a_job_that_failed_before_writing_runs_again(jobs, monkeypatch, how):
     jobs.fail["daily_sales"] = (False, how)
     assert replay(monkeypatch) == 1 and jobs.ran == ORDER[:4]
@@ -62,11 +65,40 @@ def test_a_job_that_failed_before_writing_runs_again(jobs, monkeypatch, how):
     assert replay(monkeypatch) == 0 and jobs.ran == ORDER[:4] + ORDER[3:]
 
 
-@pytest.mark.parametrize("how", [1, "ctrl-c"])
+@pytest.mark.parametrize("how", [1, "interrupted"])
 def test_a_job_that_failed_after_writing_does_not_run_again(jobs, monkeypatch, how):
     jobs.fail["raw_orders"] = (True, how)  # an append: twice would double the rows
     assert replay(monkeypatch) == 1
     assert replay(monkeypatch) == 0 and jobs.ran == ORDER
+
+
+@pytest.mark.parametrize("wrote", [True, False])
+def test_a_job_left_behind_is_not_started_again(jobs, monkeypatch, wrote):
+    jobs.fail["raw_orders"] = (False, "left")
+    assert replay(monkeypatch) == 1
+    jobs.fail.clear()
+    assert "did not see this job end" in replay(monkeypatch) and jobs.ran == ["raw_orders"]
+    if wrote:  # it finished on its own in the meantime
+        jobs.world.tables["demo.raw_orders"].current = 98
+    assert replay(monkeypatch, "--job-ended") == 0
+    assert jobs.ran == (ORDER if wrote else ["raw_orders"] + ORDER)
+
+
+def test_ctrl_c_waits_for_the_job_to_end(tmp_path):
+    """A real Ctrl-C, sent to the whole process group as a terminal does: the job goes on to its end."""
+    done = tmp_path / "done"
+    job = f"echo started; sleep 1; echo x > {done}"
+    code = f"from undo import cli; print('says', cli.run_job(['sh', '-c', {job!r}]))"
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    assert p.stdout.readline() == "started\n"
+    os.killpg(p.pid, signal.SIGINT)
+    assert "says interrupted" in p.communicate(timeout=20)[0] and done.exists()
+
+
+def test_a_later_plan_does_not_remove_what_replay_needs(jobs, monkeypatch):
+    kept = [p.name for p in Path().glob("plan-*.applied.json")]
+    Path("plan.json").unlink()  # what `undo plan` does first
+    assert len(kept) == 1 and replay(monkeypatch, plan=kept[0]) == 0 and jobs.ran == ORDER
 
 
 def test_a_job_that_writes_nothing_stops(jobs, monkeypatch, capsys):

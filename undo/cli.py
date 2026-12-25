@@ -1,9 +1,10 @@
 """undo plan <table> <snapshot>: what a bad load reached, and how to go back.
 undo apply <plan.json>: go back, all tables in one commit or none.
-undo replay <plan.json>: run the undone jobs again, in their old order.
+undo replay <applied plan>: run the undone jobs again, in their old order.
 
 A plan that is safe to apply goes to plan.json. A refused plan writes no file and
-removes an older plan.json, so it cannot be applied by mistake. Format 1:
+removes an older plan.json, so it cannot be applied by mistake. `apply` keeps its own
+copy, plan-<hash>.applied.json, for `replay`. Format 1:
 
   format, catalog {uri, warehouse}, bad {table, snapshot, time}
   tables: every table to roll back, in the order the bad data reached them
@@ -119,12 +120,20 @@ def bad_plan(args, bad):
     return tables, graph.make_plan(tables, runs, bad["table"], int(bad["snapshot"]), broken)
 
 
+def keep(path):
+    """A copy that a later `undo plan` does not remove: replay still needs it."""
+    text = Path(path).read_bytes()
+    copy = Path(f"plan-{hashlib.sha256(text).hexdigest()[:12]}.applied.json")
+    copy.write_bytes(text)
+    return copy
+
+
 def apply(args):
     saved = load_plan(args.plan)
     moves = saved["tables"]
     tables, fresh = bad_plan(args, saved["bad"])
     if all(current(tables, m["table"]) == m["restore_snapshot"] and tables[m["table"]].uuid == m["uuid"] for m in moves):
-        print("Already applied: every table is at its restore point. Nothing was changed.")
+        print(f"Already applied: every table is at its restore point. Nothing was changed.\nTo run the jobs again: undo replay {keep(args.plan)}")
         return 0
     moved = [m["table"] for m in moves if current(tables, m["table"]) != m["expected_snapshot"]]
     if moved:
@@ -157,6 +166,7 @@ def apply(args):
     for m in moves:
         print(f"  {m['table']}  back to {m['restore_snapshot']}")
     print(f"Rolled back {len(moves)} table(s) in one commit. Not covered, as listed in the plan: anything outside these tables.")
+    print(f"To run the jobs again: undo replay {keep(args.plan)}")
     # a job outside the plan can read bad data between the check above and the commit
     try:
         _, after = bad_plan(args, saved["bad"])
@@ -206,6 +216,18 @@ def read_jobs(path):
         raise graph.Refused(f"cannot read {path}: {problem}") from None
 
 
+def run_job(command):
+    """Run it to its end -> what went wrong, or "". Ctrl-C does not reach the job: `docker compose run`
+    would exit at once, while its container goes on and still writes."""
+    job = subprocess.Popen(command, start_new_session=True)
+    try:
+        code = job.wait()
+    except KeyboardInterrupt:
+        print("\nCtrl-C: stopping after this job. Press it again to leave now, with the job still running.", flush=True)
+        return f"interrupted, and the job ended with exit code {job.wait()}"
+    return f"exit code {code}" if code else ""
+
+
 def replay(args):
     saved = load_plan(args.plan)
     steps = replay_steps(saved, read_jobs(args.jobs))
@@ -230,7 +252,13 @@ def replay(args):
         away = [m["table"] for m in saved["tables"] if now[m["table"]] != m["restore_snapshot"]]
         if away:
             raise graph.Refused(f"not at the restore point: {', '.join(away)}. Run `undo apply` first. Nothing was run")
-        state = {"plan": mark, "heads": now, "done": [], "running": None}
+        state = {"plan": mark, "heads": now, "done": [], "running": None, "ended": True}
+    if not state["ended"]:
+        if not args.job_ended:
+            name = next(s["name"] for s in steps if s["key"] == state["running"])
+            raise graph.Refused(f"I did not see this job end last time: {name}. If it still runs, a second run could write the "
+                                "same data twice. Nothing was run. Make sure that it has ended, then add --job-ended")
+        state["ended"] = True
 
     for number, step in enumerate(steps, 1):
         if step["key"] in state["done"]:
@@ -243,20 +271,22 @@ def replay(args):
         if did and len(did) < len(set(step["tables"])):
             raise graph.Refused(f"{title}: it stopped halfway last time and wrote only {', '.join(did)}. Finish or undo that by hand")
         if did:
-            print(f"{title}: failed last time, but only after it wrote its data. Not run again")
+            print(f"{title}: stopped last time, but only after it wrote its data. Not run again")
         elif not step["command"]:
             print(f"{title}: skipped, as the jobs file says")
         else:
             print(f"{title}: {step['command']}", flush=True)
-            state["running"] = step["key"]
+            state |= {"running": step["key"], "ended": False}
             save()
             try:
-                problem = subprocess.run(shlex.split(step["command"])).returncode
-                problem = problem and f"exit code {problem}"
-            except (OSError, ValueError) as error:
+                problem = run_job(shlex.split(step["command"]))
+            except (OSError, ValueError) as error:  # it never started
                 problem = f"{type(error).__name__}: {error}"
             except KeyboardInterrupt:
-                problem = "interrupted"
+                print(f"\nLEFT {title}: it may still be running. Make sure that it has ended before you replay again.")
+                return 1
+            state["ended"] = True
+            save()
             if not problem:
                 now = heads()
                 left = set(step["tables"]) - set(written(step, now))
@@ -287,6 +317,7 @@ def main():
     r = commands.add_parser("replay", help="run the undone jobs again; run it again to continue after a failure")
     r.add_argument("plan", help="the plan that was applied")
     r.add_argument("--jobs", default="jobs.yaml", help="the command for each job")
+    r.add_argument("--job-ended", action="store_true", help="you checked that the job replay lost sight of has ended")
     r.set_defaults(run=replay)
     args = parser.parse_args()
     try:
