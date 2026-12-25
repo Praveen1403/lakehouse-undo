@@ -48,9 +48,9 @@ uv run undo plan demo.raw_orders 0
 
 ```
 REFUSED: 0 is not a snapshot of demo.raw_orders: wrong ID, or it has expired. It has:
-  4611243360133206127  2026-12-25 09:55:22 UTC  append
-  9035364539259323201  2026-12-25 09:55:44 UTC  append
-  7802170293056649996  2026-12-25 09:56:34 UTC  append
+  2416221205311990112  2026-12-25 10:08:46 UTC  append
+  5077416177076896488  2026-12-25 10:09:31 UTC  append
+  3508468239034732892  2026-12-25 10:10:19 UTC  append
 ```
 
 Plan with that ID. This changes nothing. It prints each table, why it is affected and where it goes back to:
@@ -61,8 +61,8 @@ uv run undo plan demo.raw_orders <the last ID>
 
 ```
 8. demo.kpi_report
-   now      1420665343694900761
-   back to  3477091149001877502  (2026-12-25 09:56:15 UTC)
+   now      858925656073926383
+   back to  3956377950583425626  (2026-12-25 10:10:03 UTC)
    why      demo.raw_orders -> demo.clean_orders -> demo.daily_sales -> demo.sales_summary -> demo.kpi_report
 ```
 
