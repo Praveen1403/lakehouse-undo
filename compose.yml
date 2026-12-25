@@ -1,0 +1,56 @@
+# Dev-only keys below: the stack is local and throwaway.
+name: lakehouse-undo
+
+services:
+  postgres:
+    image: postgres:17.12-alpine3.25
+    environment: {POSTGRES_PASSWORD: dev-only, POSTGRES_DB: catalog}
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck: {test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 2s, retries: 30}
+    mem_limit: 512m
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    command: server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0 -s3 -s3.config=/etc/s3.json
+    volumes: ["s3:/data", "./demo/s3.json:/etc/s3.json:ro"]
+    healthcheck: {test: ["CMD", "nc", "-z", "127.0.0.1", "8333"], interval: 2s, retries: 30}
+    mem_limit: 1g
+
+  bucket:
+    image: chrislusf/seaweedfs:4.59
+    entrypoint: ["sh", "-c", "echo 's3.bucket.create -name warehouse' | weed shell -master=seaweedfs:9333"]
+    depends_on: {seaweedfs: {condition: service_healthy}}
+
+  migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.3
+    command: ["migrate"]
+    environment: &lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgres://postgres:dev-only@postgres:5432/catalog
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgres://postgres:dev-only@postgres:5432/catalog
+      LAKEKEEPER__PG_ENCRYPTION_KEY: dev-only-encryption-key
+    depends_on: {postgres: {condition: service_healthy}}
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.3
+    command: ["serve"]
+    environment: *lakekeeper
+    ports: ["127.0.0.1:8181:8181"]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    healthcheck: {test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"], interval: 2s, retries: 30}
+    mem_limit: 512m
+
+  spark:
+    build: demo
+    image: lakehouse-undo-spark:4.0.5
+    profiles: [jobs]
+    user: root
+    environment:
+      AWS_ACCESS_KEY_ID: dev-only
+      AWS_SECRET_ACCESS_KEY: dev-only-secret
+      AWS_REGION: us-east-1
+    volumes: ["./demo:/demo:ro", "./events:/events"]
+    mem_limit: 3g
+
+volumes:
+  pg:
+  s3:

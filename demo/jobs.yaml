@@ -1,0 +1,10 @@
+# The command that runs each job again. The name is the Spark app name, as `undo plan` shows it.
+# For one special load, use its snapshot ID as the name. Leave the command empty ('') to skip it.
+raw_orders: docker compose run --rm -T spark sh /demo/run.sh raw_orders
+clean_orders: docker compose run --rm -T spark sh /demo/run.sh clean_orders
+customer_totals: docker compose run --rm -T spark sh /demo/run.sh customer_totals
+daily_sales: docker compose run --rm -T spark sh /demo/run.sh daily_sales
+product_sales: docker compose run --rm -T spark sh /demo/run.sh product_sales
+top_customers: docker compose run --rm -T spark sh /demo/run.sh top_customers
+sales_summary: docker compose run --rm -T spark sh /demo/run.sh sales_summary
+kpi_report: docker compose run --rm -T spark sh /demo/run.sh kpi_report

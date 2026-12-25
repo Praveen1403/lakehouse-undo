@@ -1,0 +1,1 @@
+{"identities": [{"name": "dev", "credentials": [{"accessKey": "dev-only", "secretKey": "dev-only-secret"}], "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}

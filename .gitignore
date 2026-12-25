@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+events/*.jsonl
+plan*.json
+plan*.part
+.DS_Store
+# Working notes, kept local
+/PLAN.md
+/CLAUDE.md
+/progress.md
