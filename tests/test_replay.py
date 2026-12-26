@@ -10,8 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_apply import move
 from test_apply import undo as _undo
-from test_apply import world  # noqa: F401
+from test_apply import edit, world  # noqa: F401
 from undo import cli
 
 ORDER = ["raw_orders", "clean_orders", "customer_totals", "daily_sales", "product_sales", "top_customers", "sales_summary", "kpi_report"]
@@ -27,7 +28,7 @@ def jobs(world, monkeypatch):  # noqa: F811
         ran.append(name)
         writes, code = fail.get(name, (True, 0))
         if writes:
-            world.tables[f"demo.{name}"].current = next(new)
+            move(world.tables[f"demo.{name}"], next(new))
         if code == "left":
             raise KeyboardInterrupt
         return code and str(code)
@@ -79,9 +80,41 @@ def test_a_job_left_behind_is_not_started_again(jobs, monkeypatch, wrote):
     jobs.fail.clear()
     assert "did not see this job end" in replay(monkeypatch) and jobs.ran == ["raw_orders"]
     if wrote:  # it finished on its own in the meantime
-        jobs.world.tables["demo.raw_orders"].current = 98
+        move(jobs.world.tables["demo.raw_orders"], 98)
     assert replay(monkeypatch, "--job-ended") == 0
     assert jobs.ran == (ORDER if wrote else ["raw_orders"] + ORDER)
+
+
+def test_the_same_plan_under_another_name_shares_its_progress(jobs, monkeypatch):
+    jobs.fail["raw_orders"] = (False, "left")
+    assert replay(monkeypatch) == 1
+    kept = next(Path().glob("plan-*.applied.json")).name
+    assert "did not see this job end" in replay(monkeypatch, plan=kept) and jobs.ran == ["raw_orders"]
+
+
+def test_a_job_that_stopped_between_two_writes_is_not_called_done(jobs, monkeypatch):
+    """DELETE, then INSERT: two snapshots of one app run. It died after the first."""
+    def twice(plan):
+        undone = next(t for t in plan["tables"] if t["table"] == "demo.daily_sales")["undone"]
+        undone.append(undone[0] | {"snapshot": "5"})
+
+    edit(twice)
+    jobs.fail["daily_sales"] = (True, 1)
+    assert replay(monkeypatch) == 1
+    assert "stopped halfway" in replay(monkeypatch) and jobs.ran == ORDER[:4]
+    move(jobs.world.tables["demo.daily_sales"], 98)  # finished by hand
+    assert replay(monkeypatch) == 0 and jobs.ran == ORDER
+
+
+def test_a_job_that_wrote_only_one_of_its_tables_is_not_called_done(jobs, monkeypatch):
+    def together(plan):
+        runs = {t["table"]: t["undone"][0] for t in plan["tables"]}
+        runs["demo.product_sales"]["runs"] = runs["demo.daily_sales"]["runs"]
+
+    edit(together)
+    jobs.fail["daily_sales"] = (True, 1)
+    assert replay(monkeypatch) == 1
+    assert "stopped halfway" in replay(monkeypatch) and jobs.ran == ORDER[:4]
 
 
 def test_ctrl_c_waits_for_the_job_to_end(tmp_path):
@@ -124,9 +157,9 @@ def test_a_missing_command_refuses_before_anything_runs(jobs, monkeypatch):
 
 
 def saved(*undone):
-    """undone: (table, snapshot, minute, runs, jobs, reason)"""
-    return {"tables": [{"table": t, "undone": [{"snapshot": s, "at_ms": at, "runs": runs, "jobs": names, "reason": why}]}
-                       for t, s, at, runs, names, why in undone]}
+    """undone: (table, snapshot, minute, runs, jobs, reason[, tables with bad data it read])"""
+    return {"tables": [{"table": t, "undone": [{"snapshot": s, "at_ms": at, "runs": runs, "jobs": names, "reason": why, "read_bad": list(*read)}]}
+                       for t, s, at, runs, names, why, *read in undone]}
 
 
 def test_steps():
@@ -138,6 +171,25 @@ def test_steps():
     assert [(s["command"], s["tables"]) for s in steps] == [("", ["t.c"]), ("x", ["t.a", "t.b"]), ("y", ["t.a"])]
     with pytest.raises(cli.graph.Refused, match="unknown job -> t.a, snapshot 15"):
         cli.replay_steps(saved(("t.a", "15", 1, [], [], "unknown source, on top of bad data")), {"load": "x"})
+
+
+def test_one_app_run_cannot_have_two_commands():
+    plan = saved(("t.a", "11", 5, ["r1"], ["load"], "bad load"), ("t.a", "12", 6, ["r1"], ["load"], "good load, on top of bad data"))
+    for commands in ({"11": "", "12": "load good"}, {"11": "", "load": "x"}):
+        with pytest.raises(cli.graph.Refused, match="different commands"):
+            cli.replay_steps(plan, commands)
+    assert len(cli.replay_steps(plan, {"11": "x", "12": "x"})) == 1
+
+
+def test_an_order_that_cannot_be_repeated_refuses():
+    # app A writes x, B builds y from x, then A builds z from y: neither A first nor B first is right
+    a, b = (["A"], ["a"], "built from bad data"), (["B"], ["b"], "built from bad data")
+    x, y = ("t.x", "1", 1, *a, []), ("t.y", "2", 2, *b, ["t.x"])
+    commands = {"a": "a", "b": "b"}
+    with pytest.raises(cli.graph.Refused, match="t.z"):
+        cli.replay_steps(saved(x, y, ("t.z", "3", 3, *a, ["t.y"])), commands)
+    # A's second write does not need B: fine
+    assert len(cli.replay_steps(saved(x, y, ("t.z", "3", 3, *a, ["t.x"])), commands)) == 2
 
 
 def test_a_long_id_stays_exact(tmp_path):

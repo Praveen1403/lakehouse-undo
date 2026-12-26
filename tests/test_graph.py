@@ -291,6 +291,78 @@ def test_ids_stay_exact():
     assert runs["r"].outputs == {("t", None, True)}
 
 
+def child(events, parent):
+    """The same events, as the work of one Spark app."""
+    facet = {"parent": {"run": {"runId": parent}, "job": {"name": parent}}}
+    return [json.dumps(e | {"run": e["run"] | {"facets": facet}}) for e in map(json.loads, events)]
+
+
+def test_bad_data_carried_in_the_memory_of_an_app_refuses():
+    # One app reads raw@2 into Python and writes `a` from there. The write names no input.
+    a = table("a", (11, 2, "overwrite"), (12, 12, "overwrite"))
+    look = [event("START", "look", 11 * STEP, "look.x", [dataset("raw", 2)])]
+    events = RAW_JOBS + [job(2, "a", 11)]
+    result = plan([RAW, a], events + [child(look, "app"), child(job(12, "a", 12), "app")], "raw", 2)
+    assert "a may hold bad data" in result["refusals"][0] and "same app" in result["refusals"][0]
+    # Another app, or a look that came later: not connected.
+    assert got(plan([RAW, a], events + [child(look, "other"), child(job(12, "a", 12), "app")], "raw", 2)) == {"raw": 1}
+    late = [event("START", "look", 13 * STEP, "look.x", [dataset("raw", 2)])]
+    assert got(plan([RAW, a], events + [child(late, "app"), child(job(12, "a", 12), "app")], "raw", 2)) == {"raw": 1}
+
+
+def test_a_lost_start_event_refuses():
+    # Only START named the input, and it is missing.
+    a = table("a", (11, 2, "overwrite"), (12, 11, "overwrite"))
+    result = plan([RAW, a], RAW_JOBS + [job(2, "a", 11, [("raw", 1)]), job(11, "a", 12)[1:]], "raw", 2)
+    assert "a may hold bad data" in result["refusals"][0]
+
+
+def test_tables_built_from_a_partly_repaired_table_are_named():
+    raw = table("raw", (1, 1, "append"), (2, 10, "append"), (3, 12, "overwrite", PART))
+    a = table("a", (11, 2, "overwrite"), (12, 13, "overwrite"))
+    result = plan([raw, a], RAW_JOBS + [job(12, "raw", 3), job(2, "a", 11, [("raw", 1)]), job(13, "a", 12, [("raw", 3)])], "raw", 2)
+    assert got(result) == {"raw": 1, "a": 11}
+    assert "only some rows" in result["warnings"][0] and "everything built from it: a" in result["warnings"][0]
+
+
+def test_a_good_write_of_the_same_app_run_is_warned_about():
+    # One app appended raw@2 (good), then raw@3 (bad). Running it again loads the good rows twice.
+    raw = table("raw", (1, 1, "append"), (2, 10, "append"), (3, 11, "append", PART))
+    events = [job(1, "raw", 1, node="append_data"), child(job(10, "raw", 2, node="append_data"), "app"), child(job(11, "raw", 3, node="append_data"), "app")]
+    result = plan([raw], events, "raw", 3)
+    assert got(result) == {"raw": 2}
+    assert any("app also wrote raw" in w and "not rolled back" in w for w in result["warnings"])
+
+
+def test_a_restore_point_that_may_be_bad_refuses():
+    # a@12 has no event and may have read raw@2; a@13 surely did.
+    a = table("a", (11, 2, "overwrite"), (12, 11, "overwrite"), (13, 12, "overwrite"))
+    result = plan([RAW, a], RAW_JOBS + [job(2, "a", 11, [("raw", 1)]), job(12, "a", 13, [("raw", 2)])], "raw", 2)
+    assert any("restore point 12 may hold bad data" in r for r in result["refusals"])
+
+
+def test_an_app_may_have_opened_its_input_when_it_started():
+    # The write began at step 11, after raw@2 landed, but its app has run since step 9.
+    a = table("a", (11, 2, "overwrite"), (12, 11, "overwrite"))
+    app = event("START", "app", 9 * STEP, "app")
+    write = child(job(11, "a", 12, [("raw", 2)]), "app")
+    result = plan([RAW, a], RAW_JOBS + [job(2, "a", 11, [("raw", 1)]), app, write], "raw", 2)
+    assert "may have read good data" in result["warnings"][0]
+
+
+def test_clocks_that_disagree():
+    # By the clocks, a@12 was written before raw@2, which its event names. Within a minute that is only a doubt.
+    for early, refuses in ((0.05, True), (0.2, False)):
+        a = table("a", (11, 2, "overwrite"), (12, 10 - early, "overwrite"))
+        events = RAW_JOBS + [job(2, "a", 11, [("raw", 1)]), job(10 - early, "a", 12, [("raw", 2)])]
+        assert bool(plan([RAW, a], events, "raw", 2)["refusals"]) == refuses
+
+
+def test_full_overwrite_with_delete_files_left_is_not_trusted():
+    raw = table("raw", (1, 1, "append"), (2, 10, "append"), (3, 12, "overwrite", {**FULL, "total-delete-files": "1"}))
+    assert got(plan([raw], RAW_JOBS + [job(12, "raw", 3)], "raw", 2)) == {"raw": 1}
+
+
 def test_wrong_table_or_snapshot_refuses():
     with pytest.raises(Refused, match="no table nope"):
         plan([RAW], RAW_JOBS, "nope", 2)

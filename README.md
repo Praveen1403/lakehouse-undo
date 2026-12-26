@@ -84,14 +84,14 @@ make show TABLE=kpi_report
 
 ## When something goes wrong
 
-The tool refuses when it is not sure. I tried each of these for real:
+The tool refuses when it is not sure:
 
 | What happens | What it does |
 |---|---|
-| A table changes after the plan was made | `apply` refuses and changes nothing |
+| A table changes, or a job starts to read the bad data, after the plan was made | `apply` refuses and changes nothing |
 | The catalog is down | stops, changes nothing |
 | The catalog never answers the commit | says `UNKNOWN`. Run `apply` again: it checks what is true first |
-| A job fails during `replay` | stops there. The same command continues from that job |
+| A job fails during `replay` | stops there. The same command continues from that job, or refuses if the job had written only part of its data |
 | Ctrl-C during `replay` | lets the running job finish, then stops |
 | Ctrl-C twice | leaves at once. The next `replay` refuses until you say, with `--job-ended`, that the job has ended |
 
@@ -104,11 +104,14 @@ It also refuses if a version it needs has expired, or if a table has changes wit
 - **Finding out that data is bad.** A person names the table and the load.
 - **Anything outside the lakehouse:** dashboards, exports, emails already sent.
 - **Jobs without lineage.** Spark must send OpenLineage events. The plan warns about versions with no matching event, but a job that only reads bad data and writes elsewhere is invisible.
+- **Data that passes through a program's memory,** for example with `collect()`. If a write names no input, and the same Spark app read bad data before, the plan refuses. If the write also names another, clean input, the tool can't tell.
 - **Jobs that read an old version by ID or time, or a branch.** Lineage records only the latest version.
 - **Good loads on top of the bad one** are undone too. The plan lists them, and `replay` runs them again.
+- **One Spark app that does several things** runs again as a whole. The plan warns if that would repeat a good load, and `replay` refuses if no single order of the jobs is right.
+- **Something else that writes to a job's table while that job fails** looks like the job's own work to `replay`.
 - **`replay` runs today's job on today's source.** Fix the source first. A job that depends on the date it runs may need its own command in the jobs file.
 - **Your job command must end when the job ends.** If it only submits work and returns, `replay` sees no new data and stops. If it is killed while the work goes on, check that the job is gone before you replay.
-- **A short gap.** A job outside the plan can still copy bad data in the moment before the commit. `apply` looks again afterwards and names such a table.
+- **A short gap.** A job outside the plan can still copy bad data in the moment before the commit. `apply` refuses if a running job is already known to read it, and looks again afterwards.
 - **Old versions must still exist.** If your clean-up jobs expire them within a day, you have a day.
 - **Only tested with** Spark, the Lakekeeper catalog, and 10 small tables. Not Delta, Hudi or Airflow.
 

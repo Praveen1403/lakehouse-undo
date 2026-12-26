@@ -6,8 +6,9 @@ It follows snapshots, not table names. Two things carry bad data forward:
 A table is affected when its *current* snapshot holds bad data. Going back means
 its nearest older snapshot that does not.
 
-A link that is possible but not proven never adds a table and never drops one:
-it makes the plan refuse and name the table.
+A read that is possible but not proven never adds a table and never drops one:
+it makes the plan refuse and name the table. A snapshot that replaced only some
+files counts as still holding the bad rows, and the plan warns about it.
 """
 
 import json
@@ -21,7 +22,7 @@ from datetime import UTC, datetime
 CLOCK_SLACK_MS = 60_000
 # Spark's plan node, inside the job name. The OVERWRITE facet is no proof: MERGE and UPDATE set it too.
 FULL_OVERWRITE = re.compile(r"\.(overwrite_by_expression|overwrite_partitions_dynamic)\.")
-NO_EVENT = "has no lineage event, so what it was built from is unknown"
+NO_EVENT = "has no complete lineage event, so what it was built from is unknown"
 
 
 class Refused(Exception):
@@ -155,6 +156,7 @@ class Graph:
         self._history()
         for run in runs.values():
             self._link_run(run)
+        self._link_memory()
         self._link_parents()
 
     def _edge(self, *args, **kw):
@@ -231,7 +233,7 @@ class Graph:
                 continue  # the job wrote nothing: this was already the latest version
             if run not in node.runs:
                 node.runs.append(run)
-            if node.unknown == NO_EVENT:
+            if node.unknown == NO_EVENT and run.start is not None:  # only START may have named the inputs
                 node.unknown = None
             recorded = defaultdict(set)
             for name, sid, iceberg in run.inputs:
@@ -257,6 +259,24 @@ class Graph:
                         "the event does not say which snapshot was read" if not seen
                         else "the table changed while the job ran, and the event may name the wrong snapshot")
                     self._edge(sid, target, "read", sure, why)
+
+    def _link_memory(self):
+        """A write that names no input may hold what its app read before, for example with collect()."""
+        apps = defaultdict(list)
+        for run in self.runs.values():
+            if run.parent and run.inputs:
+                apps[run.parent].append(run)
+        for key, node in list(self.nodes.items()):
+            if any(run.inputs for run in node.runs):
+                continue
+            for run in node.runs:
+                for other in apps[run.parent]:
+                    if (other.start or other.end) > node.ts:
+                        continue
+                    for name, sid, _ in other.inputs:
+                        for src in {sid} if sid is not None else self._could_read(self._today(name), other.start, other.end):
+                            if src != key:
+                                self._edge(src, key, "read", False, f"job {run.app} names no input for it, but the same app read this before")
 
     def _link_parents(self):
         for key, node in self.nodes.items():
@@ -391,7 +411,9 @@ def make_plan(tables, runs, bad_table, bad_id, broken=()):
                           "jobs": sorted({r.app for r in node.runs}),
                           "runs": sorted({r.parent or r.id for r in node.runs}), "reason": reason, "read_bad": reads})
             if sid != bad_id and not reads and g.keeps(sid) == "maybe":
-                warnings.append(f"{table.name}: {sid} ({s.op}) replaced or deleted only some rows. The bad ones may be gone already; it is undone to be safe")
+                later = sorted({g.nodes[k].table for k in g.spread([sid], sure_only=True)} & tables.keys() - {table.name})
+                warnings.append(f"{table.name}: {sid} ({s.op}) replaced or deleted only some rows. The bad ones may be gone already; it is undone to be safe"
+                                + (f". So is everything built from it: {', '.join(later)}" if later else ""))
             mixed = {e.src for e in g.into[sid] if not e.sure and e.src not in tainted}
             if reads and mixed:
                 warnings.append(f"{table.name}: {', '.join(reads)} changed while the job for {sid} ran, so it may have read good data. It is undone to be safe")
@@ -403,10 +425,12 @@ def make_plan(tables, runs, bad_table, bad_id, broken=()):
     affected.sort(key=lambda t: (t.pop("_order"), t["table"]))
 
     again = {run for t in affected for s in t["undone"] for run in s["runs"]}
+    undone = {int(s["snapshot"]) for t in affected for s in t["undone"]}
     extra = defaultdict(set)
     for run in runs.values():
         if (run.parent or run.id) in again:
-            extra[run.app] |= {g.nodes[sid].table for _, sid, _ in run.outputs if sid is not None} - {t["table"] for t in affected}
+            extra[run.app] |= {g.nodes[sid].table for _, sid, _ in run.outputs
+                               if sid is not None and sid not in undone and run in g.nodes[sid].runs}
     warnings += [f"job {app} also wrote {', '.join(sorted(others))}, not rolled back. Running the job again writes there again"
                  for app, others in sorted(extra.items()) if others]
 

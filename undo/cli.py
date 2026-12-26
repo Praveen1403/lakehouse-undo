@@ -112,6 +112,17 @@ def current(tables, name):
     return str(tables[name].current) if name in tables else "no table"
 
 
+def landed(tables, move):
+    """Was this table taken back, even if something wrote to it since? After the last time it was at the
+    plan's snapshot, the catalog's log then shows the restore point."""
+    table = tables.get(move["table"])
+    if not table or table.uuid != move["uuid"] or current(tables, move["table"]) == move["expected_snapshot"]:
+        return False
+    heads = [str(sid) for _, sid in table.log]
+    since = heads[::-1].index(move["expected_snapshot"]) if move["expected_snapshot"] in heads else 0
+    return str(table.current) == move["restore_snapshot"] or move["restore_snapshot"] in heads[len(heads) - since:]
+
+
 def bad_plan(args, bad):
     """Look again from scratch -> (tables, the plan as it would be now). Events first, as in plan()."""
     with open(args.events, encoding="utf-8", errors="replace") as file:
@@ -128,13 +139,25 @@ def keep(path):
     return copy
 
 
+def report_leftover(plan):
+    """A job outside the plan can read bad data between the check and the commit. 1 if one may have."""
+    if not plan["tables"] and not plan["refusals"]:
+        return 0
+    print("\nBUT bad data is still in, or may be in: " + ", ".join([t["table"] for t in plan["tables"]] + plan["refusals"])
+          + "\nA job may have copied it just before the commit. Run `undo plan` again.")
+    return 1
+
+
 def apply(args):
     saved = load_plan(args.plan)
     moves = saved["tables"]
     tables, fresh = bad_plan(args, saved["bad"])
-    if all(current(tables, m["table"]) == m["restore_snapshot"] and tables[m["table"]].uuid == m["uuid"] for m in moves):
-        print(f"Already applied: every table is at its restore point. Nothing was changed.\nTo run the jobs again: undo replay {keep(args.plan)}")
-        return 0
+    if all(landed(tables, m) for m in moves):
+        since = [m["table"] for m in moves if current(tables, m["table"]) != m["restore_snapshot"]]
+        print("Already applied: every table was taken back. Nothing was changed now."
+              + (f"\nThese have changed again since: {', '.join(since)}" if since else "")
+              + f"\nTo run the jobs again: uv run undo replay {keep(args.plan)}")
+        return report_leftover(fresh)
     moved = [m["table"] for m in moves if current(tables, m["table"]) != m["expected_snapshot"]]
     if moved:
         raise graph.Refused(f"changed since the plan was made: {', '.join(moved)}. Nothing was changed. Run `undo plan` again")
@@ -148,6 +171,11 @@ def apply(args):
         other = sorted({t[0] for t in wanted(fresh) ^ wanted(saved)})
         raise graph.Refused(f"a new plan would differ for: {', '.join(other)}. Nothing was changed. Run `undo plan` again")
 
+    news = [w for w in fresh["warnings"] if w not in saved.get("warnings", [])]
+    if news:  # for example a job that reads the bad data right now, and would write it after the commit
+        raise graph.Refused("there is something new since the plan was made. Nothing was changed. Run `undo plan` again\n  " + "\n  ".join(news))
+
+    kept = keep(args.plan)  # before the commit: replay needs it, however this ends
     state, words = catalog.commit(moves)
     if state != "done":
         # ask the catalog what is true, also after a rejection: something in between may have sent it twice
@@ -155,29 +183,24 @@ def apply(args):
             tables = catalog.read_tables()
         except Exception:
             state, tables = "unknown", {}
-        if tables and all(current(tables, m["table"]) == m["restore_snapshot"] for m in moves):
+        if tables and all(landed(tables, m) for m in moves):
             state = "done"
         elif state == "rejected":
             raise graph.Refused(f"the catalog refused the commit, so nothing was changed. Run `undo plan` again. It said: {words}")
         else:
-            print(f"UNKNOWN: no clear answer from the catalog ({words}). {'The tables have not moved so far, but the' if tables else 'The'} "
+            print(f"UNKNOWN: no clear answer from the catalog ({words}). {'The tables have not been taken back so far, but the' if tables else 'The'} "
                   "request may still arrive. Wait a minute and run the same command again.")
             return 2
     for m in moves:
         print(f"  {m['table']}  back to {m['restore_snapshot']}")
     print(f"Rolled back {len(moves)} table(s) in one commit. Not covered, as listed in the plan: anything outside these tables.")
-    print(f"To run the jobs again: undo replay {keep(args.plan)}")
-    # a job outside the plan can read bad data between the check above and the commit
+    print(f"To run the jobs again: uv run undo replay {kept}")
     try:
         _, after = bad_plan(args, saved["bad"])
     except Exception as problem:
         print(f"\nThe tables are rolled back, but the last check failed ({type(problem).__name__}). Run `undo plan` again to see if bad data is left.")
         return 1
-    if after["tables"] or after["refusals"]:
-        print("\nBUT bad data is still in, or may be in: " + ", ".join([t["table"] for t in after["tables"]] + after["refusals"])
-              + "\nA job may have copied it just before the commit. Run `undo plan` again.")
-        return 1
-    return 0
+    return report_leftover(after)
 
 
 def replay_steps(saved, commands):
@@ -188,21 +211,34 @@ def replay_steps(saved, commands):
             if s["reason"] == "maintenance":
                 continue
             key = s["runs"][0] if len(s["runs"]) == 1 else s["snapshot"]
-            step = steps.setdefault(key, {"key": key, "jobs": s["jobs"], "snapshots": [], "tables": [], "at": s["at_ms"]})
+            step = steps.setdefault(key, {"key": key, "jobs": s["jobs"], "snapshots": [], "tables": [], "reads": [], "at": s["at_ms"]})
             step["snapshots"].append(s["snapshot"])
             step["tables"].append(t["table"])
             step["at"] = min(step["at"], s["at_ms"])
+            step["reads"].append((s["at_ms"], s["read_bad"]))
     missing = []
     for step in steps.values():
-        names = step["snapshots"] + (step["jobs"] if len(step["jobs"]) == 1 else [])
-        found = [commands[name] for name in names if name in commands]
+        job = commands.get(step["jobs"][0]) if len(step["jobs"]) == 1 else None
+        found = [c for c in (commands.get(snapshot, job) for snapshot in step["snapshots"]) if c is not None]
         step["name"] = f"{', '.join(step['jobs']) or 'unknown job'} -> {', '.join(step['tables'])}"
         step["command"] = found[0] if found else None
+        if len(set(found)) > 1:
+            raise graph.Refused(f"one app run made snapshots {', '.join(step['snapshots'])} ({step['name']}), so it runs again as a whole, but "
+                                "the jobs file has different commands for them. Nothing was run. Give them all the same command")
         if not found:
             missing.append(f"{step['name']}, snapshot {step['snapshots'][0]}")
     if missing:
         raise graph.Refused("no command for these. Nothing was run. Add the job name or the snapshot ID to the jobs file, "
                             "with an empty command to skip it:\n  " + "\n  ".join(missing))
+    # A step runs where its first write was. It must not need what a later step builds.
+    made = [(s["at_ms"], t["table"], steps[s["runs"][0] if len(s["runs"]) == 1 else s["snapshot"]])
+            for t in saved["tables"] for s in t["undone"] if s["reason"] != "maintenance"]
+    for step in steps.values():
+        for at, tables in step["reads"]:
+            for when, table, source in made:
+                if table in tables and when < at and source["at"] > step["at"]:
+                    raise graph.Refused(f"no single order is right: {step['name']} read {table}, which {source['name']} had built in between. "
+                                        "Nothing was run. Run these jobs by hand")
     return sorted(steps.values(), key=lambda s: s["at"])
 
 
@@ -231,8 +267,8 @@ def run_job(command):
 def replay(args):
     saved = load_plan(args.plan)
     steps = replay_steps(saved, read_jobs(args.jobs))
-    progress = Path(args.plan).with_suffix(".progress.json")
     mark = hashlib.sha256(Path(args.plan).read_bytes()).hexdigest()
+    progress = Path(args.plan).with_name(f"plan-{mark[:12]}.progress.json")  # the same for every copy of this plan
     state = json.loads(progress.read_text()) if progress.exists() else {}
 
     def save():
@@ -241,17 +277,23 @@ def replay(args):
         part.replace(progress)
 
     def heads():
-        tables = catalog.read_tables()
+        tables.update(catalog.read_tables())
         return {m["table"]: current(tables, m["table"]) for m in saved["tables"]}
 
     def written(step, now):
         return [t for t in dict.fromkeys(step["tables"]) if now[t] != state["heads"][t]]
 
+    def writes(table):
+        """How often the table's head moved since the last step."""
+        log = [str(sid) for _, sid in tables[table].log] if table in tables else []
+        return log[::-1].index(state["heads"][table]) if state["heads"][table] in log else 0
+
+    tables = {}
     now = heads()
     if state.get("plan") != mark:
         away = [m["table"] for m in saved["tables"] if now[m["table"]] != m["restore_snapshot"]]
         if away:
-            raise graph.Refused(f"not at the restore point: {', '.join(away)}. Run `undo apply` first. Nothing was run")
+            raise graph.Refused(f"not at the restore point: {', '.join(away)}. Run `undo apply` first. If you did, something has written to them since. Nothing was run")
         state = {"plan": mark, "heads": now, "done": [], "running": None, "ended": True}
     if not state["ended"]:
         if not args.job_ended:
@@ -268,8 +310,9 @@ def replay(args):
         if others:
             raise graph.Refused(f"something else changed {', '.join(others)} since the last step. Stopped before {title}")
         did = written(step, now)
-        if did and len(did) < len(set(step["tables"])):
-            raise graph.Refused(f"{title}: it stopped halfway last time and wrote only {', '.join(did)}. Finish or undo that by hand")
+        short = [t for t in dict.fromkeys(step["tables"]) if writes(t) < step["tables"].count(t)]
+        if did and short:
+            raise graph.Refused(f"{title}: it stopped halfway last time. It wrote less than before to {', '.join(short)}. Finish or undo that by hand")
         if did:
             print(f"{title}: stopped last time, but only after it wrote its data. Not run again")
         elif not step["command"]:

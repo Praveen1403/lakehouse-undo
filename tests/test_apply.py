@@ -14,12 +14,19 @@ from undo.graph import Snapshot
 EVENTS = str(Path(__file__).parent / "fixtures/events.jsonl")
 
 
+def move(table, sid):
+    """The head moves, and the catalog's log shows it."""
+    table.log.append((table.log[-1][0] + 1, sid))
+    table.current = sid
+
+
 class World:
     """Ten tables. `commit` moves them, unless `answer` says something else happens."""
 
     def __init__(self):
         self.tables, _, _ = recorded()
         self.sent, self.answer, self.lands, self.broken_after = [], ("done", ""), True, False
+        self.then = lambda: None  # what someone else does right after the commit
 
     def read(self):
         if self.broken_after and self.sent:
@@ -30,7 +37,8 @@ class World:
         self.sent.append(moves)
         if self.lands:
             for m in moves:
-                self.tables[m["table"]].current = int(m["restore_snapshot"])
+                move(self.tables[m["table"]], int(m["restore_snapshot"]))
+        self.then()
         return self.answer
 
     def heads(self):
@@ -139,10 +147,74 @@ def test_a_lost_answer_that_did_not_land_is_unknown(world, monkeypatch, broken, 
     assert "UNKNOWN" in capsys.readouterr().out and len(world.sent) == 1
 
 
+@pytest.mark.parametrize("answer", [("unknown", "ReadTimeout"), ("rejected", "HTTP 409")])
+def test_a_lost_answer_is_found_out_even_if_a_table_moved_again(world, monkeypatch, answer, capsys):
+    world.answer, world.then = answer, lambda: move(world.tables["demo.kpi_report"], 77)
+    assert undo(monkeypatch, "apply", "plan.json") == 0
+    assert "Rolled back 8 table(s)" in capsys.readouterr().out
+    assert undo(monkeypatch, "apply", "plan.json") == 0
+    out = capsys.readouterr().out
+    assert "Already applied" in out and "changed again since: demo.kpi_report" in out and len(world.sent) == 1
+
+
+def test_the_plan_is_kept_before_the_commit(world, monkeypatch):
+    world.then = lambda: found.extend(Path().glob("plan-*.applied.json"))
+    found = []
+    undo(monkeypatch, "apply", "plan.json")
+    assert len(found) == 1
+
+
+def test_a_plan_undone_by_hand_can_be_applied_again(world, monkeypatch):
+    heads = world.heads()
+    assert undo(monkeypatch, "apply", "plan.json") == 0
+    for name, sid in heads.items():
+        move(world.tables[name], sid)
+    assert undo(monkeypatch, "apply", "plan.json") == 0 and len(world.sent) == 2
+
+
+def test_a_job_that_started_reading_bad_data_after_the_plan_refuses(world, monkeypatch, tmp_path):
+    from test_graph import dataset
+
+    bad = dataset("demo.raw_orders", world.tables["demo.raw_orders"].current)
+    late = {"eventTime": "2099-01-01T00:00:00Z", "eventType": "START", "run": {"runId": "late"}, "job": {"name": "late_job"}, "inputs": [bad]}
+    more = tmp_path / "events.jsonl"
+    more.write_text(Path(EVENTS).read_text().rstrip("\n") + "\n" + json.dumps(late) + "\n")
+    monkeypatch.setattr("test_apply.EVENTS", str(more))
+    assert "late_job" in undo(monkeypatch, "apply", "plan.json") and not world.sent
+    assert undo(monkeypatch, "plan", "demo.raw_orders", str(world.tables["demo.raw_orders"].current)) == 0  # the new plan shows it
+    assert undo(monkeypatch, "apply", "plan.json") == 0
+
+
+def test_bad_data_left_behind_is_reported_every_time(world, monkeypatch, capsys):
+    real = cli.graph.make_plan
+
+    def left(*args):  # another job copied it just before the commit
+        return real(*args) | ({"refusals": ["demo.staff may hold bad data"]} if world.sent else {})
+
+    monkeypatch.setattr(cli.graph, "make_plan", left)
+    for words in ("Rolled back", "Already applied"):
+        assert undo(monkeypatch, "apply", "plan.json") == 1
+        out = capsys.readouterr().out
+        assert words in out and "BUT bad data" in out and "demo.staff" in out
+
+
 def test_a_failed_check_afterwards_does_not_say_nothing_changed(world, monkeypatch, capsys):
     world.broken_after = True
     assert undo(monkeypatch, "apply", "plan.json") == 1
     assert "are rolled back, but the last check failed" in capsys.readouterr().out
+
+
+def test_a_table_as_the_catalog_sends_it():
+    def snapshot(sid, parent, summary):
+        return SimpleNamespace(snapshot_id=sid, parent_snapshot_id=parent, timestamp_ms=sid, sequence_number=sid, schema_id=0, summary=summary)
+
+    summary = SimpleNamespace(operation=SimpleNamespace(value="append"), additional_properties={"added-records": "5"})
+    meta = SimpleNamespace(snapshots=[snapshot(1, None, summary), snapshot(2, 1, None)], table_uuid="u", current_snapshot_id=2, current_schema_id=0,
+                           snapshot_log=[SimpleNamespace(timestamp_ms=1, snapshot_id=1)], refs={"main": SimpleNamespace(snapshot_id=2)})
+    table = catalog._table("a.t", meta)
+    assert (table.name, table.uuid, table.current, table.log, table.refs) == ("a.t", "u", 2, [(1, 1)], {"main": 2})
+    assert table.snapshots[2].parent == 1 and table.snapshots[1].count("added-records") == 5
+    assert (table.snapshots[1].op, table.snapshots[2].op) == ("append", "overwrite")  # unknown: never trusted
 
 
 def test_the_request_itself(monkeypatch):
