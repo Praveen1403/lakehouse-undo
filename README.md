@@ -29,7 +29,9 @@ This tool uses the lineage that Spark records with [OpenLineage](https://openlin
 
 ## Try it
 
-You need Docker with about 8 GB of memory, [uv](https://docs.astral.sh/uv/getting-started/installation/) and `make`. I only ran this on macOS, on an Apple M5.
+You need Docker with about 8 GB of memory, [uv](https://docs.astral.sh/uv/getting-started/installation/) and `make`. I ran it on macOS (Apple M5), and on Ubuntu 24.04 (ARM) in a container with its own Docker Engine, not on an x86 computer.
+
+On Windows, use [WSL 2](https://learn.microsoft.com/windows/wsl/install) and clone the project inside it, not under `/mnt/c`. I have not tested that.
 
 Build the tables, then add the bad load. `make up` asks you to accept the terms of [Lakekeeper](https://docs.lakekeeper.io/about/license/), the catalog.
 
